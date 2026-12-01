@@ -4,6 +4,10 @@ Alle wichtigen Änderungen an dieser Open Data App werden in dieser Datei dokume
 
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/) und diese App folgt [Semantic Versioning](https://semver.org/lang/de/).
 
+## 1.0.15 - 2026-12-01
+- FIX: DZT-Umkreissuche setzt `con:limit 10000` und teilt Kreise ab 10.000 Geo-Objekten über `con:totalHits` räumlich in `envelope`-Teilflächen auf. Um die 8-KiB-Relay-GET-Grenze und 504-Timeouts durch kartesische `OPTIONAL`-Joins zu vermeiden, lädt die App zweistufig: zuerst IDs und Koordinaten je Teilfläche (global im Kreis gefiltert, nach Entfernung sortiert und auf höchstens 300 begrenzt), danach alle Details und Bild-/Datenrechte in `UNION`-Paketen bis 7.200 Zeichen Relay-URL (gemessen 01.12.2026 für Vaihingen/Enz: 25 km 121 Orte in 3,9 s, 50 km 266 in 11,3 s, 100 km 300 von 388 in 23,5 s).
+- FIX: Katalog-Untertitel, `kpiKontext1` und Limit-Hinweis behaupten keine „Alle“- oder „Gesamtzahl“-Vollständigkeit mehr.
+
 ## 1.0.14 - 2026-11-03
 - DOCS: Alte Store-Screenshots unter `docs/screenshots/archive/2026-10-13/` entfernt; sie bleiben über den Git-Tag `archive/screenshots-2026-10-13` abrufbar.
 

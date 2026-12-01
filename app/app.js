@@ -430,7 +430,9 @@ async function app(configdata = {}, enclosingHtmlDivElement) {
     updateSourceNotice(state);
 
     // Normalisieren & nach Distanz sortieren
-    state.allPois = rawPois.map(p => normalizeDztPoi(p, state.lat, state.lng, state.standardSprache)).filter(Boolean);
+    state.allPois = rawPois
+      .map((p) => normalizeDztPoi(p, state.lat, state.lng, state.standardSprache))
+      .filter((p) => p && (p.distanceKm == null || p.distanceKm <= state.umkreis));
     state.allPois.sort((a, b) => (a.distanceKm ?? 999) - (b.distanceKm ?? 999));
 
     // Karte initialisieren
@@ -584,155 +586,220 @@ function normalizePreferredLanguage(value) {
   return String(value || "de").trim().toLowerCase() === "en" ? "en" : "de";
 }
 
-function buildDztSparqlQuery(lat, lng, radiusKm, preferredLanguage = "de") {
+function wgHaversineKm(lat1, lng1, lat2, lng2) {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function buildWgGeoQuery(lat, lng, radiusKm, box = null) {
   const numLat = Number(lat);
   const numLng = Number(lng);
   if (!validCoordinates(numLat, numLng)) throw new Error("Für die DZT-Abfrage sind gültige Standortkoordinaten erforderlich.");
   const radius = normalizeRadiusKm(radiusKm);
-  const language = normalizePreferredLanguage(preferredLanguage);
-  const geoShapeJson = JSON.stringify({
-    query: {
-      geo_shape: {
-        geometry: {
-          shape: { type: "circle", radius: `${radius}km`, coordinates: [numLng, numLat] },
-          relation: "intersects"
-        }
+  const circle = {
+    geo_shape: {
+      geometry: {
+        shape: { type: "circle", radius: `${radius}km`, coordinates: [numLng, numLat] },
+        relation: "intersects"
       }
     }
-  });
-  const geoFilter = `
-  ?search a inst:dzt-geo-shapes ;
-    con:query ${JSON.stringify(geoShapeJson)} ;
-    con:entities ?s .`;
+  };
+  const query = box
+    ? {
+        bool: {
+          filter: [
+            circle,
+            {
+              geo_shape: {
+                geometry: {
+                  shape: {
+                    type: "envelope",
+                    coordinates: [
+                      [Number(box.west.toFixed(4)), Number(box.north.toFixed(4))],
+                      [Number(box.east.toFixed(4)), Number(box.south.toFixed(4))]
+                    ]
+                  },
+                  relation: "intersects"
+                }
+              }
+            }
+          ]
+        }
+      }
+    : circle;
+  return JSON.stringify({ query });
+}
 
+function compactWgSparqlQuery(readableQuery) {
+  const whereIdx = readableQuery.indexOf("WHERE");
+  const head = whereIdx >= 0 ? readableQuery.slice(0, whereIdx) : readableQuery;
+  const resultNames = new Set([
+    "?s",
+    ...Array.from(head.matchAll(/\?([A-Za-z]\w*)/g), (match) => `?${match[1]}`)
+  ]);
+  const internalNames = new Map();
+  return readableQuery.split(/("(?:\\.|[^"\\])*"|<https?:\/\/[^>]*>)/g).map((part, index) => (index % 2 ? part : part
+    .replace(/\?[A-Za-z]\w*/g, (name) => {
+      if (resultNames.has(name)) return name;
+      if (!internalNames.has(name)) internalNames.set(name, `?v${internalNames.size.toString(36)}`);
+      return internalNames.get(name);
+    })
+    .replace(/\s+/g, " ").replace(/\s*([{}();,.=])\s*/g, "$1").replace(/\s+\?/g, "?").trim()
+  )).join("");
+}
+
+function buildWgRelayUrl(endpointPath, readableQuery) {
+  const query = compactWgSparqlQuery(readableQuery);
+  const path = `${endpointPath}?query=${encodeURIComponent(query)}`;
+  return `${getOdasAppBasePath()}/dzt?path=${encodeURIComponent(path)}`;
+}
+
+async function fetchWgSparql(endpointPath, readableQuery) {
+  const relayUrl = buildWgRelayUrl(endpointPath, readableQuery);
+  const response = await fetch(relayUrl, { headers: { "Accept": "application/sparql-results+json" } });
+
+  if (response.status === 401 || response.status === 403) {
+    throw new Error("Der Zugang zum DZT Knowledge Graph wurde abgelehnt (API-Key im Store prüfen).");
+  }
+  if (response.status === 429) {
+    throw new Error("Das Abfragelimit der DZT-Schnittstelle wurde erreicht. Bitte versuchen Sie es später erneut.");
+  }
+  if (!response.ok) {
+    throw new Error(`DZT-Schnittstelle antwortet mit Status HTTP ${response.status}`);
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch (error) {
+    throw new Error(`Die DZT-Schnittstelle liefert kein gültiges JSON: ${error.message}`);
+  }
+  if (!data || !data.results || !Array.isArray(data.results.bindings)) {
+    throw new Error("Die DZT-Schnittstelle liefert eine unerwartete JSON-Antwortstruktur; erwartet wird results.bindings.");
+  }
+  return data.results.bindings;
+}
+
+/* Der DZT-Connector liefert ohne con:limit wechselnde Teilmengen und kappt bei
+ * con:limit 10000 hart bei 10.000 Geo-Objekten. Kreise >= 10.000 Geo-Objekte werden
+ * deshalb vorab in Teilflächen aufgeteilt (Muster oda-veranstaltungskalender). */
+async function planWgGeoQueries(endpointPath, lat, lng, radiusKm) {
+  const numLat = Number(lat);
+  const numLng = Number(lng);
+  const radius = normalizeRadiusKm(radiusKm);
+  const winkel = radius / 6371;
+  const latDelta = (winkel * 180 / Math.PI) * 1.01;
+  const lonDelta = (Math.asin(Math.min(1, Math.sin(winkel) / Math.cos(numLat * Math.PI / 180))) * 180 / Math.PI) * 1.01;
+  const umkreisBox = {
+    west: numLng - lonDelta,
+    east: numLng + lonDelta,
+    south: numLat - latDelta,
+    north: numLat + latDelta
+  };
+
+  const teile = async (box, tiefe) => {
+    const geoQuery = buildWgGeoQuery(numLat, numLng, radius, box);
+    const query = `PREFIX inst: <http://www.ontotext.com/connectors/elasticsearch/instance#>
+PREFIX con: <http://www.ontotext.com/connectors/elasticsearch#>
+SELECT ?wgGeoTotal WHERE {
+  ?search a inst:dzt-geo-shapes ;
+    con:query ${JSON.stringify(geoQuery)} ;
+    con:limit 1 ;
+    con:totalHits ?wgGeoTotal .
+}`;
+    const bindings = await fetchWgSparql(endpointPath, query);
+    const wert = bindings[0] && bindings[0].wgGeoTotal;
+    const total = wert && String(wert.value).trim() !== "" ? Number(wert.value) : NaN;
+    if (!Number.isSafeInteger(total) || total < 0) {
+      throw new Error("Die DZT-Schnittstelle liefert eine unerwartete Geo-Trefferzahl.");
+    }
+    if (total === 0) return [];
+    if (total < 10000) return [geoQuery];
+    if (tiefe >= 8) {
+      throw new Error("Die Geo-Abfrage kann diesen Umkreis nicht vollständig erfassen. Bitte einen kleineren Radius wählen.");
+    }
+    const bounds = box || umkreisBox;
+    let a, b;
+    if (tiefe % 2 === 0) {
+      const mitte = (bounds.west + bounds.east) / 2;
+      a = { ...bounds, east: mitte };
+      b = { ...bounds, west: mitte };
+    } else {
+      const mitte = (bounds.south + bounds.north) / 2;
+      a = { ...bounds, north: mitte };
+      b = { ...bounds, south: mitte };
+    }
+    const first = await teile(a, tiefe + 1);
+    const second = await teile(b, tiefe + 1);
+    return first.concat(second);
+  };
+
+  return teile(null, 0);
+}
+
+// Stufe 1: Nur IDs und Koordinaten je Teilfläche (kein Kartesisches Produkt mit Bildern/Lizenzen).
+function buildWineryGeoIdsQuery(lat, lng, radiusKm, geoQuery = null) {
+  const geoShapeJson = geoQuery || buildWgGeoQuery(lat, lng, radiusKm);
   return `PREFIX inst: <http://www.ontotext.com/connectors/elasticsearch/instance#>
 PREFIX con: <http://www.ontotext.com/connectors/elasticsearch#>
 PREFIX schema: <https://schema.org/>
 
-SELECT ?s
-  (SAMPLE(?namePreferredVal) AS ?namePreferred)
-  (SAMPLE(?nameDeVal) AS ?nameDe)
-  (SAMPLE(?nameNeutralVal) AS ?nameNeutral)
-  (SAMPLE(?nameAnyVal) AS ?name)
-  (SAMPLE(?descPreferredVal) AS ?descPreferred)
-  (SAMPLE(?descDeVal) AS ?descDe)
-  (SAMPLE(?descNeutralVal) AS ?descNeutral)
-  (SAMPLE(?descAnyVal) AS ?desc)
-  (SAMPLE(?latVal) AS ?lat)
-  (SAMPLE(?lngVal) AS ?lng)
-  (SAMPLE(?streetVal) AS ?street)
-  (SAMPLE(?postalVal) AS ?postal)
-  (SAMPLE(?cityVal) AS ?city)
-  (SAMPLE(?freeVal) AS ?free)
-  (SAMPLE(?telVal) AS ?telephone)
-  (SAMPLE(?urlVal) AS ?url)
-  (SAMPLE(?menuVal) AS ?hasMenu)
-  (SAMPLE(?dataLicenseValue) AS ?dataLicense)
-  (GROUP_CONCAT(DISTINCT ?publisherResolved; separator=" · ") AS ?publisher)
-  (GROUP_CONCAT(DISTINCT ?sdPublisherResolved; separator=" · ") AS ?sdPublisher)
-  (GROUP_CONCAT(DISTINCT ?dataCreditValue; separator=" · ") AS ?dataCreditText)
-  (GROUP_CONCAT(DISTINCT ?dataCopyrightValue; separator=" · ") AS ?dataCopyrightNotice)
-  (GROUP_CONCAT(DISTINCT ?dataLicenseAuthorValue; separator=" · ") AS ?dataLicenseAuthors)
-  (GROUP_CONCAT(DISTINCT ?dataLicenseCopyrightHolderValue; separator=" · ") AS ?dataLicenseCopyrightHolders)
-  (GROUP_CONCAT(DISTINCT ?type; separator=",") AS ?types)
-  (GROUP_CONCAT(DISTINCT ?imageRecord; separator="\\n") AS ?imageRecords)
-WHERE {${geoFilter}
+SELECT ?s (SAMPLE(?latVal) AS ?lat) (SAMPLE(?lngVal) AS ?lng) WHERE {
+  { SELECT DISTINCT ?s WHERE {
+    ?search a inst:dzt-geo-shapes ;
+      con:query ${JSON.stringify(geoShapeJson)} ;
+      con:limit 10000 ;
+      con:entities ?s .
+  } }
   ?s a schema:Winery ;
-    schema:name ?nameAnyVal .
-  OPTIONAL { ?s schema:name ?namePreferredVal . FILTER(LCASE(LANG(?namePreferredVal)) = "${language}") }
-  OPTIONAL { ?s schema:name ?nameDeVal . FILTER(LCASE(LANG(?nameDeVal)) = "de") }
-  OPTIONAL { ?s schema:name ?nameNeutralVal . FILTER(LANG(?nameNeutralVal) = "") }
-  OPTIONAL {
-    ?s schema:description/schema:text? ?descAnyVal .
-    FILTER(isLiteral(?descAnyVal))
-    OPTIONAL { ?s schema:description/schema:text? ?descPreferredVal . FILTER(isLiteral(?descPreferredVal) && LCASE(LANG(?descPreferredVal)) = "${language}") }
-    OPTIONAL { ?s schema:description/schema:text? ?descDeVal . FILTER(isLiteral(?descDeVal) && LCASE(LANG(?descDeVal)) = "de") }
-    OPTIONAL { ?s schema:description/schema:text? ?descNeutralVal . FILTER(isLiteral(?descNeutralVal) && LANG(?descNeutralVal) = "") }
-  }
-  OPTIONAL { ?s a ?type }
+    schema:name ?nameVal .
   OPTIONAL {
     ?s schema:geo ?geo .
-    ?geo schema:latitude ?latVal .
-    ?geo schema:longitude ?lngVal .
-  }
-  OPTIONAL {
-    ?s schema:address ?addr .
-    OPTIONAL { ?addr schema:streetAddress ?streetVal }
-    OPTIONAL { ?addr schema:postalCode ?postalVal }
-    OPTIONAL { ?addr schema:addressLocality ?cityVal }
-  }
-  OPTIONAL { ?s schema:telephone ?telVal }
-  OPTIONAL { ?s schema:url ?urlVal }
-  OPTIONAL { ?s schema:hasMenu ?menuVal }
-  OPTIONAL { ?s schema:isAccessibleForFree ?freeVal }
-  OPTIONAL { ?s schema:license ?directDataLicenseValue }
-  OPTIONAL {
-    ?s schema:sdLicense ?dataLicenseNode .
-    OPTIONAL { ?dataLicenseNode schema:license ?linkedDataLicenseValue }
-    OPTIONAL {
-      ?dataLicenseNode schema:author ?dataLicenseAuthorNode .
-      OPTIONAL { ?dataLicenseAuthorNode schema:name ?dataLicenseAuthorNameValue . FILTER(isLiteral(?dataLicenseAuthorNameValue)) }
-      BIND(IF(BOUND(?dataLicenseAuthorNameValue), ?dataLicenseAuthorNameValue,
-        IF(isLiteral(?dataLicenseAuthorNode), ?dataLicenseAuthorNode, "")) AS ?dataLicenseAuthorValue)
-      FILTER(STR(?dataLicenseAuthorValue) != "")
-    }
-    OPTIONAL {
-      ?dataLicenseNode schema:copyrightHolder ?dataLicenseCopyrightHolderNode .
-      OPTIONAL { ?dataLicenseCopyrightHolderNode schema:name ?dataLicenseCopyrightHolderNameValue . FILTER(isLiteral(?dataLicenseCopyrightHolderNameValue)) }
-      BIND(IF(BOUND(?dataLicenseCopyrightHolderNameValue), ?dataLicenseCopyrightHolderNameValue,
-        IF(isLiteral(?dataLicenseCopyrightHolderNode), ?dataLicenseCopyrightHolderNode, "")) AS ?dataLicenseCopyrightHolderValue)
-      FILTER(STR(?dataLicenseCopyrightHolderValue) != "")
-    }
-  }
-  BIND(COALESCE(?linkedDataLicenseValue, ?directDataLicenseValue, "") AS ?dataLicenseValue)
-  OPTIONAL {
-    ?s schema:publisher ?publisherNode .
-    OPTIONAL { ?publisherNode schema:name ?publisherNameValue . FILTER(isLiteral(?publisherNameValue)) }
-    BIND(IF(BOUND(?publisherNameValue), ?publisherNameValue,
-      IF(isLiteral(?publisherNode), ?publisherNode, "")) AS ?publisherResolved)
-    FILTER(STR(?publisherResolved) != "")
-  }
-  OPTIONAL {
-    ?s schema:sdPublisher ?sdPublisherNode .
-    OPTIONAL { ?sdPublisherNode schema:name ?sdPublisherNameValue . FILTER(isLiteral(?sdPublisherNameValue)) }
-    BIND(IF(BOUND(?sdPublisherNameValue), ?sdPublisherNameValue,
-      IF(isLiteral(?sdPublisherNode), ?sdPublisherNode, "")) AS ?sdPublisherResolved)
-    FILTER(STR(?sdPublisherResolved) != "")
-  }
-  OPTIONAL { ?s schema:creditText ?dataCreditValue . FILTER(isLiteral(?dataCreditValue)) }
-  OPTIONAL { ?s schema:copyrightNotice ?dataCopyrightValue . FILTER(isLiteral(?dataCopyrightValue)) }
-  OPTIONAL {
-    ?s schema:image ?imgObj .
-    ?imgObj schema:contentUrl ?imageUrlValue .
-    OPTIONAL { ?imgObj schema:license ?imageLicenseValue }
-    OPTIONAL { ?imgObj schema:creditText ?imageCreditValue . FILTER(isLiteral(?imageCreditValue)) }
-    OPTIONAL { ?imgObj schema:creator ?imageCreatorLiteral . FILTER(isLiteral(?imageCreatorLiteral)) }
-    OPTIONAL {
-      ?imgObj schema:creator ?imageCreatorNode .
-      ?imageCreatorNode schema:name ?imageCreatorNameValue .
-    }
-    BIND(COALESCE(?imageCreatorNameValue, ?imageCreatorLiteral, "") AS ?imageCreatorResolved)
-    OPTIONAL {
-      ?imgObj schema:copyrightHolder ?imageCopyrightHolderNode .
-      OPTIONAL { ?imageCopyrightHolderNode schema:name ?imageCopyrightHolderNameValue . FILTER(isLiteral(?imageCopyrightHolderNameValue)) }
-    }
-    BIND(IF(BOUND(?imageCopyrightHolderNameValue), ?imageCopyrightHolderNameValue,
-      IF(BOUND(?imageCopyrightHolderNode), IF(isLiteral(?imageCopyrightHolderNode), ?imageCopyrightHolderNode, ""), "")) AS ?imageCopyrightHolderResolved)
-    OPTIONAL { ?imgObj schema:copyrightNotice ?imageCopyrightValue . FILTER(isLiteral(?imageCopyrightValue)) }
-    OPTIONAL { ?imgObj schema:url ?imageSourceValue }
-    BIND(CONCAT(
-      ENCODE_FOR_URI(STR(?imageUrlValue)), "|",
-      ENCODE_FOR_URI(STR(COALESCE(?imageLicenseValue, ""))), "|",
-      ENCODE_FOR_URI(STR(COALESCE(?imageCreditValue, ""))), "|",
-      ENCODE_FOR_URI(STR(COALESCE(?imageCreatorResolved, ""))), "|",
-      ENCODE_FOR_URI(STR(COALESCE(?imageCopyrightHolderResolved, ""))), "|",
-      ENCODE_FOR_URI(STR(COALESCE(?imageCopyrightValue, ""))), "|",
-      ENCODE_FOR_URI(STR(COALESCE(?imageSourceValue, "")))
-    ) AS ?imageRecord)
+    ?geo schema:latitude ?latVal ; schema:longitude ?lngVal .
   }
 }
-GROUP BY ?s
-LIMIT 300`;
+GROUP BY ?s`;
+}
+
+function wgSparqlIri(value) {
+  const text = String(value || "").trim();
+  if (!text || /[<>\s"{}|\\^`]/.test(text)) {
+    throw new Error("Die DZT-Schnittstelle liefert eine ungültige Objekt-IRI.");
+  }
+  return `<${text}>`;
+}
+
+// Stufe 2: Details je Paket über UNION laden (Muster oda-museums-landkarte), verhindert 504-Timeouts.
+function buildWineryDetailsQuery(ids) {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    throw new Error("Für die Detailabfrage wird mindestens eine Weingut-ID benötigt.");
+  }
+  const values = ids.map(wgSparqlIri).join(" ");
+  return `PREFIX s: <https://schema.org/>
+SELECT ?s ?name ?nameLang ?desc ?descLang ?lat ?lng ?street ?postal ?city ?free ?tel ?url ?hasMenu ?type ?publisher ?sdPublisher ?dataCredit ?dataCopyright ?dataLicense ?dataLicenseAuthor ?dataLicenseHolder ?img ?imgUrl ?imgLicense ?imgCredit ?imgCreator ?imgHolder ?imgCopyright ?imgSource WHERE {
+  VALUES ?s { ${values} }
+  { ?s s:name ?name BIND(LANG(?name) AS ?nameLang) }
+  UNION { ?s s:description/s:text? ?desc FILTER(isLiteral(?desc)) BIND(LANG(?desc) AS ?descLang) }
+  UNION { ?s a ?type }
+  UNION { ?s s:geo ?g . ?g s:latitude ?lat ; s:longitude ?lng }
+  UNION { ?s s:address ?a . OPTIONAL { ?a s:streetAddress ?street } OPTIONAL { ?a s:postalCode ?postal } OPTIONAL { ?a s:addressLocality ?city } }
+  UNION { ?s s:telephone ?tel }
+  UNION { ?s s:url ?url }
+  UNION { ?s s:hasMenu ?hasMenu }
+  UNION { ?s s:isAccessibleForFree ?free }
+  UNION { ?s s:license ?dataLicense }
+  UNION { ?s s:sdLicense ?dl . OPTIONAL { ?dl s:license ?dataLicense } OPTIONAL { ?dl s:author/s:name? ?dataLicenseAuthor FILTER(isLiteral(?dataLicenseAuthor)) } OPTIONAL { ?dl s:copyrightHolder/s:name? ?dataLicenseHolder FILTER(isLiteral(?dataLicenseHolder)) } }
+  UNION { ?s s:publisher/s:name? ?publisher FILTER(isLiteral(?publisher)) }
+  UNION { ?s s:sdPublisher/s:name? ?sdPublisher FILTER(isLiteral(?sdPublisher)) }
+  UNION { ?s s:creditText ?dataCredit FILTER(isLiteral(?dataCredit)) }
+  UNION { ?s s:copyrightNotice ?dataCopyright FILTER(isLiteral(?dataCopyright)) }
+  UNION { ?s s:image ?img . ?img s:contentUrl ?imgUrl . OPTIONAL { ?img s:license ?imgLicense } OPTIONAL { ?img s:creditText ?imgCredit FILTER(isLiteral(?imgCredit)) } OPTIONAL { ?img s:creator/s:name? ?imgCreator FILTER(isLiteral(?imgCreator)) } OPTIONAL { ?img s:copyrightHolder/s:name? ?imgHolder FILTER(isLiteral(?imgHolder)) } OPTIONAL { ?img s:copyrightNotice ?imgCopyright FILTER(isLiteral(?imgCopyright)) } OPTIONAL { ?img s:url ?imgSource } }
+}`;
 }
 
 function sparqlValue(binding, key, fallback = "") {
@@ -740,73 +807,170 @@ function sparqlValue(binding, key, fallback = "") {
   return value == null ? fallback : String(value);
 }
 
-function chooseLocalizedBinding(binding, preferredKey, germanKey, neutralKey, anyKey, fallback = "") {
-  return sparqlValue(binding, preferredKey) || sparqlValue(binding, germanKey) ||
-    sparqlValue(binding, neutralKey) || sparqlValue(binding, anyKey) || fallback;
-}
-
-function decodeImageRecords(value) {
-  if (!value) return [];
-  return String(value).split(/\r?\n/).map((record) => {
-    const fields = record.split("|");
-    if (fields.length !== 7) return null;
-    try {
-      const [url, license, credit, creator, copyrightHolder, copyright, sourceUrl] = fields.map((field) => decodeURIComponent(field));
-      return {
-        "@type": "ImageObject",
-        "schema:contentUrl": url,
-        "schema:license": license,
-        "schema:creditText": credit,
-        "schema:creator": creator,
-        "schema:copyrightHolder": copyrightHolder,
-        "schema:copyrightNotice": copyright,
-        "schema:url": sourceUrl,
-      };
-    } catch (_) {
-      return null;
-    }
-  }).filter(Boolean);
-}
-
-function convertSparqlBindingToPoi(binding, preferredLanguage = "de") {
+function chooseWgLocalizedValue(entries, preferredLanguage = "de", fallback = "") {
+  if (!entries || entries.length === 0) return fallback;
   const language = normalizePreferredLanguage(preferredLanguage);
-  const types = sparqlValue(binding, "types").split(",").filter(Boolean);
-  const images = decodeImageRecords(sparqlValue(binding, "imageRecords"));
-  const lat = sparqlValue(binding, "lat");
-  const lng = sparqlValue(binding, "lng");
-  return {
-    "@context": { schema: "https://schema.org/" },
-    "@id": sparqlValue(binding, "s"),
-    "@type": types.length ? types : ["https://schema.org/Winery"],
-    "schema:name": chooseLocalizedBinding(binding, "namePreferred", "nameDe", "nameNeutral", "name", "Weingut"),
-    "schema:description": chooseLocalizedBinding(binding, "descPreferred", "descDe", "descNeutral", "desc"),
-    "schema:geo": lat !== "" && lng !== "" ? {
-      "@type": "GeoCoordinates",
-      "schema:latitude": Number(lat),
-      "schema:longitude": Number(lng),
-    } : null,
-    "schema:address": {
-      "@type": "PostalAddress",
-      "schema:streetAddress": sparqlValue(binding, "street"),
-      "schema:postalCode": sparqlValue(binding, "postal"),
-      "schema:addressLocality": sparqlValue(binding, "city"),
-    },
-    "schema:telephone": sparqlValue(binding, "telephone"),
-    "schema:url": sparqlValue(binding, "url"),
-    "schema:hasMenu": sparqlValue(binding, "hasMenu"),
-    "schema:license": sparqlValue(binding, "dataLicense"),
-    "schema:publisher": sparqlValue(binding, "sdPublisher") || sparqlValue(binding, "publisher"),
-    "schema:creditText": [
-      sparqlValue(binding, "dataCreditText"),
-      sparqlValue(binding, "dataLicenseAuthors") ? `Autor: ${sparqlValue(binding, "dataLicenseAuthors")}` : "",
-    ].filter(Boolean).join(" · "),
-    "schema:copyrightNotice": [
-      sparqlValue(binding, "dataCopyrightNotice"),
-      sparqlValue(binding, "dataLicenseCopyrightHolders") ? `Rechteinhaber: ${sparqlValue(binding, "dataLicenseCopyrightHolders")}` : "",
-    ].filter(Boolean).join(" · "),
-    "schema:image": images.length > 1 ? images : (images[0] || null),
-    "schema:isAccessibleForFree": binding && binding.free ? (binding.free.value === "true" || binding.free.value === "1") : undefined,
+  const byLang = (target) => entries.find((entry) => entry.language === target);
+  const hit = byLang(language) || byLang("de") || byLang("") || entries[0];
+  return hit ? hit.text : fallback;
+}
+
+function mergeWineryDetailBindings(orderedIds, bindings, preferredLanguage = "de") {
+  const language = normalizePreferredLanguage(preferredLanguage);
+  const byId = new Map();
+  const ensureEntry = (id) => {
+    if (!byId.has(id)) {
+      byId.set(id, {
+        id,
+        names: [],
+        descs: [],
+        types: new Set(),
+        lat: "",
+        lng: "",
+        street: "",
+        postal: "",
+        city: "",
+        telephone: "",
+        url: "",
+        hasMenu: "",
+        free: null,
+        dataLicense: "",
+        publishers: new Set(),
+        sdPublishers: new Set(),
+        dataCredits: new Set(),
+        dataCopyrights: new Set(),
+        dataLicenseAuthors: new Set(),
+        dataLicenseHolders: new Set(),
+        images: new Map(),
+      });
+    }
+    return byId.get(id);
   };
+
+  for (const id of orderedIds) ensureEntry(id);
+
+  for (const binding of bindings) {
+    if (!binding || !binding.s || typeof binding.s.value !== "string") {
+      throw new Error("Die DZT-Schnittstelle enthält einen ungültigen SPARQL-Datensatz.");
+    }
+    const entry = ensureEntry(binding.s.value);
+    const name = sparqlValue(binding, "name");
+    if (name) entry.names.push({ text: name, language: sparqlValue(binding, "nameLang").toLowerCase() });
+    const desc = sparqlValue(binding, "desc");
+    if (desc) entry.descs.push({ text: desc, language: sparqlValue(binding, "descLang").toLowerCase() });
+    const type = sparqlValue(binding, "type");
+    if (type) entry.types.add(type);
+    const lat = sparqlValue(binding, "lat");
+    const lng = sparqlValue(binding, "lng");
+    if (entry.lat === "" && lat !== "" && lng !== "") {
+      entry.lat = lat;
+      entry.lng = lng;
+    }
+    if (!entry.street) entry.street = sparqlValue(binding, "street");
+    if (!entry.postal) entry.postal = sparqlValue(binding, "postal");
+    if (!entry.city) entry.city = sparqlValue(binding, "city");
+    if (!entry.telephone) entry.telephone = sparqlValue(binding, "tel");
+    if (!entry.url) entry.url = sparqlValue(binding, "url");
+    if (!entry.hasMenu) entry.hasMenu = sparqlValue(binding, "hasMenu");
+    if (entry.free === null && binding.free && binding.free.value != null) {
+      entry.free = binding.free.value === "true" || binding.free.value === "1";
+    }
+    const dataLicense = sparqlValue(binding, "dataLicense");
+    if (!entry.dataLicense && dataLicense) entry.dataLicense = dataLicense;
+    const publisher = sparqlValue(binding, "publisher");
+    if (publisher) entry.publishers.add(publisher);
+    const sdPublisher = sparqlValue(binding, "sdPublisher");
+    if (sdPublisher) entry.sdPublishers.add(sdPublisher);
+    const dataCredit = sparqlValue(binding, "dataCredit");
+    if (dataCredit) entry.dataCredits.add(dataCredit);
+    const dataCopyright = sparqlValue(binding, "dataCopyright");
+    if (dataCopyright) entry.dataCopyrights.add(dataCopyright);
+    const dlAuthor = sparqlValue(binding, "dataLicenseAuthor");
+    if (dlAuthor) entry.dataLicenseAuthors.add(dlAuthor);
+    const dlHolder = sparqlValue(binding, "dataLicenseHolder");
+    if (dlHolder) entry.dataLicenseHolders.add(dlHolder);
+
+    const imgUrl = sparqlValue(binding, "imgUrl");
+    if (imgUrl) {
+      const imgKey = sparqlValue(binding, "img") || imgUrl;
+      if (!entry.images.has(imgKey)) {
+        entry.images.set(imgKey, {
+          "@type": "ImageObject",
+          "schema:contentUrl": imgUrl,
+          "schema:license": "",
+          "schema:creditText": "",
+          "schema:creator": "",
+          "schema:copyrightHolder": "",
+          "schema:copyrightNotice": "",
+          "schema:url": "",
+        });
+      }
+      const imgObj = entry.images.get(imgKey);
+      if (!imgObj["schema:license"]) imgObj["schema:license"] = sparqlValue(binding, "imgLicense");
+      if (!imgObj["schema:creditText"]) imgObj["schema:creditText"] = sparqlValue(binding, "imgCredit");
+      if (!imgObj["schema:creator"]) imgObj["schema:creator"] = sparqlValue(binding, "imgCreator");
+      if (!imgObj["schema:copyrightHolder"]) imgObj["schema:copyrightHolder"] = sparqlValue(binding, "imgHolder");
+      if (!imgObj["schema:copyrightNotice"]) imgObj["schema:copyrightNotice"] = sparqlValue(binding, "imgCopyright");
+      if (!imgObj["schema:url"]) imgObj["schema:url"] = sparqlValue(binding, "imgSource");
+    }
+  }
+
+  return orderedIds.map((id) => {
+    const entry = byId.get(id);
+    const images = Array.from(entry.images.values());
+    const dataLicenseAuthors = Array.from(entry.dataLicenseAuthors).join(" · ");
+    const dataLicenseCopyrightHolders = Array.from(entry.dataLicenseHolders).join(" · ");
+    return {
+      "@context": { schema: "https://schema.org/" },
+      "@id": entry.id,
+      "@type": entry.types.size ? Array.from(entry.types) : ["https://schema.org/Winery"],
+      "schema:name": chooseWgLocalizedValue(entry.names, language, "Weingut"),
+      "schema:description": chooseWgLocalizedValue(entry.descs, language, ""),
+      "schema:geo": entry.lat !== "" && entry.lng !== "" ? {
+        "@type": "GeoCoordinates",
+        "schema:latitude": Number(entry.lat),
+        "schema:longitude": Number(entry.lng),
+      } : null,
+      "schema:address": {
+        "@type": "PostalAddress",
+        "schema:streetAddress": entry.street,
+        "schema:postalCode": entry.postal,
+        "schema:addressLocality": entry.city,
+      },
+      "schema:telephone": entry.telephone,
+      "schema:url": entry.url,
+      "schema:hasMenu": entry.hasMenu,
+      "schema:license": entry.dataLicense,
+      "schema:publisher": Array.from(entry.sdPublishers).join(" · ") || Array.from(entry.publishers).join(" · "),
+      "schema:creditText": [
+        Array.from(entry.dataCredits).join(" · "),
+        dataLicenseAuthors ? `Autor: ${dataLicenseAuthors}` : "",
+      ].filter(Boolean).join(" · "),
+      "schema:copyrightNotice": [
+        Array.from(entry.dataCopyrights).join(" · "),
+        dataLicenseCopyrightHolders ? `Rechteinhaber: ${dataLicenseCopyrightHolders}` : "",
+      ].filter(Boolean).join(" · "),
+      "schema:image": images.length > 1 ? images : (images[0] || null),
+      "schema:isAccessibleForFree": entry.free === null ? undefined : entry.free,
+    };
+  });
+}
+
+function chunkWineryIds(endpointPath, ids, maxBatchSize = 20, maxRelayLen = 7200) {
+  const chunks = [];
+  let current = [];
+  for (const id of ids) {
+    const candidate = current.concat([id]);
+    const urlLen = buildWgRelayUrl(endpointPath, buildWineryDetailsQuery(candidate)).length;
+    if (current.length > 0 && (candidate.length > maxBatchSize || urlLen > maxRelayLen)) {
+      chunks.push(current);
+      current = [id];
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
 }
 
 function isLocalDemoHost() {
@@ -861,7 +1025,7 @@ async function loadDztData(state) {
   }
 
   const language = normalizePreferredLanguage(state.standardSprache || state.config.standardSprache);
-  const cacheKey = `wg_dzt_cache_v2_${encodeURIComponent(JSON.stringify([
+  const cacheKey = `wg_dzt_cache_v3_${encodeURIComponent(JSON.stringify([
     configuredEndpoint,
     state.lat,
     state.lng,
@@ -883,49 +1047,46 @@ async function loadDztData(state) {
     console.warn("Session-Cache konnte nicht gelesen werden:", cacheErr);
   }
 
-  const readableQuery = buildDztSparqlQuery(state.lat, state.lng, state.umkreis, language);
-  // Der Relay kodiert den GET-Pfad ein zweites Mal. Nur die selbst erzeugte
-  // Abfrage verkürzen; Ergebnisnamen, Zeichenketten und IRIs bleiben unverändert.
-  const resultNames = new Set(["?s", ...Array.from(readableQuery.slice(0, readableQuery.indexOf("WHERE")).matchAll(/AS\s+(\?\w+)/g), (match) => match[1])]);
-  const internalNames = new Map();
-  const query = readableQuery.split(/("(?:\\.|[^"\\])*"|<https?:\/\/[^>]*>)/g).map((part, index) => index % 2 ? part : part
-    .replace(/\?[A-Za-z]\w*/g, (name) => {
-      if (resultNames.has(name)) return name;
-      if (!internalNames.has(name)) internalNames.set(name, `?v${internalNames.size.toString(36)}`);
-      return internalNames.get(name);
-    })
-    .replace(/\s+/g, " ").replace(/\s*([{}();,.=])\s*/g, "$1").replace(/\s+\?/g, "?").trim()
-  ).join("");
   const endpointPath = endpoint.pathname.replace(/^\/+api\/?/, "");
-  const path = `${endpointPath}?query=${encodeURIComponent(query)}`;
-  const relayUrl = `${getOdasAppBasePath()}/dzt?path=${encodeURIComponent(path)}`;
-  const response = await fetch(relayUrl, { headers: { "Accept": "application/sparql-results+json" } });
+  const numLat = Number(state.lat);
+  const numLng = Number(state.lng);
+  const radius = normalizeRadiusKm(state.umkreis);
+  const geoQueries = await planWgGeoQueries(endpointPath, numLat, numLng, radius);
 
-  if (response.status === 401 || response.status === 403) {
-    throw new Error("Der Zugang zum DZT Knowledge Graph wurde abgelehnt (API-Key im Store prüfen).");
-  }
-  if (response.status === 429) {
-    throw new Error("Das Abfragelimit der DZT-Schnittstelle wurde erreicht. Bitte versuchen Sie es später erneut.");
-  }
-  if (!response.ok) {
-    throw new Error(`DZT-Schnittstelle antwortet mit Status HTTP ${response.status}`);
-  }
-
-  let data;
-  try {
-    data = await response.json();
-  } catch (error) {
-    throw new Error(`Die DZT-Schnittstelle liefert kein gültiges JSON: ${error.message}`);
-  }
-  if (!data || !data.results || !Array.isArray(data.results.bindings)) {
-    throw new Error("Die DZT-Schnittstelle liefert eine unerwartete JSON-Antwortstruktur; erwartet wird results.bindings.");
-  }
-  const resultPois = data.results.bindings.map((binding) => {
-    if (!binding || !binding.s || typeof binding.s.value !== "string") {
-      throw new Error("Die DZT-Schnittstelle enthält einen ungültigen SPARQL-Datensatz.");
+  const byId = new Map();
+  for (const geoQuery of geoQueries) {
+    const stage1Query = buildWineryGeoIdsQuery(numLat, numLng, radius, geoQuery);
+    const bindings = await fetchWgSparql(endpointPath, stage1Query);
+    for (const binding of bindings) {
+      if (!binding || !binding.s || typeof binding.s.value !== "string") {
+        throw new Error("Die DZT-Schnittstelle enthält einen ungültigen SPARQL-Datensatz.");
+      }
+      const id = binding.s.value;
+      if (byId.has(id)) continue;
+      const latVal = sparqlValue(binding, "lat");
+      const lngVal = sparqlValue(binding, "lng");
+      const la = latVal !== "" ? Number(latVal) : NaN;
+      const lo = lngVal !== "" ? Number(lngVal) : NaN;
+      const distKm = validCoordinates(la, lo) ? wgHaversineKm(numLat, numLng, la, lo) : Infinity;
+      if (Number.isFinite(distKm) && distKm > radius) continue;
+      byId.set(id, { id, distKm });
     }
-    return convertSparqlBindingToPoi(binding, language);
-  });
+  }
+
+  const selectedIds = Array.from(byId.values())
+    .sort((a, b) => ((Number.isFinite(a.distKm) ? a.distKm : 1e9) - (Number.isFinite(b.distKm) ? b.distKm : 1e9)) || a.id.localeCompare(b.id))
+    .slice(0, 300)
+    .map((entry) => entry.id);
+
+  let resultPois = [];
+  if (selectedIds.length > 0) {
+    const detailBindings = [];
+    for (const chunk of chunkWineryIds(endpointPath, selectedIds)) {
+      const bindings = await fetchWgSparql(endpointPath, buildWineryDetailsQuery(chunk));
+      detailBindings.push(...bindings);
+    }
+    resultPois = mergeWineryDetailBindings(selectedIds, detailBindings, language);
+  }
 
   try {
     sessionStorage.setItem(cacheKey, JSON.stringify({ timestamp: Date.now(), data: resultPois }));
@@ -1364,7 +1525,7 @@ function renderInitialLayout(state) {
 
         <!-- 4-KPI Grid (Schale 4) -->
         <div class="sw-cockpit-kpi-grid px-3 mb-2 d-flex gap-1" id="${u}-kpi-grid">
-          <div class="p-1 rounded bg-light border text-center flex-fill" title="${escapeHtml(state.config.kpiKontext1 || 'Gesamtzahl der Weinorte')}">
+          <div class="p-1 rounded bg-light border text-center flex-fill" title="${escapeHtml(state.config.kpiKontext1 || 'Anzahl der geladenen Weinorte (max. 300)')}">
             <div class="fw-bold small" id="${u}-kpi-all">-</div>
             <div class="text-muted" style="font-size: 0.68rem;">🍷 Gesamt</div>
           </div>
@@ -1470,7 +1631,7 @@ function renderInitialLayout(state) {
         <div class="sw-catalog-header">
           <div>
             <h2 class="h4 mb-0 fw-bold" id="${u}-catalog-title">Weinorte Katalog</h2>
-            <p class="text-muted small mb-0">Alle Weingüter und Weingenuss-Ziele im Umkreis von ${state.umkreis} km um ${escapeHtml(state.ort)}</p>
+            <p class="text-muted small mb-0">Weingüter und Weingenuss-Ziele im Umkreis von ${state.umkreis} km um ${escapeHtml(state.ort)}</p>
           </div>
           <button id="${u}-catalog-back-btn" class="btn btn-outline-primary d-inline-flex align-items-center gap-2">
             <span>Zurück zur Karte</span>
@@ -2318,7 +2479,7 @@ function renderCatalogGrid(state) {
   }
 
   let html = state.sourceLimitReached
-    ? '<div class="sw-source-limit-notice" role="status">Die DZT-Abfrage liefert höchstens 300 Einträge; möglicherweise gibt es weitere. „Alle“ umfasst den geladenen Bestand.</div>'
+    ? '<div class="sw-source-limit-notice" role="status">Die DZT-Abfrage liefert höchstens 300 Einträge (die nächstgelegenen im Umkreis); möglicherweise gibt es weitere. „Alle“ umfasst den geladenen Bestand.</div>'
     : "";
   const catalogPois = state.filteredPois;
 

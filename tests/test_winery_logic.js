@@ -2,35 +2,34 @@ const assert = require("assert");
 const { loadRuntime } = require("./runtime.cjs");
 
 const app = loadRuntime();
-const query = app.buildDztSparqlQuery(48.9328, 8.9564, 25, "en");
+const stage1Query = app.buildWineryGeoIdsQuery(48.9328, 8.9564, 25);
+const detailQuery = app.buildWineryDetailsQuery(["https://example.test/winery"]);
 
-assert.ok(query.includes("schema:Winery"), "SPARQL muss schema:Winery selektieren");
-assert.ok(!query.includes("schema:TouristAttraction"), "SPARQL darf keine fremden Typen selektieren");
-assert.ok(query.includes("schema:telephone"), "SPARQL muss telephone selektieren");
-assert.ok(query.includes("LIMIT 300"), "SPARQL-Quellgrenze bleibt bei 300");
-assert.ok(query.includes('LANG(?namePreferredVal)') && query.includes('= "en"'), "Abfrage berücksichtigt die bevorzugte Sprache");
-["descAnyVal", "descPreferredVal", "descDeVal", "descNeutralVal"].forEach((field) => {
-  assert.ok(query.includes(`schema:description/schema:text? ?${field}`), `${field} unterstützt direkte Beschreibungen und CreativeWork/text`);
-  assert.ok(query.includes(`FILTER(isLiteral(?${field})`), `${field} schließt Beschreibungs-IRIs aus`);
+assert.ok(stage1Query.includes("schema:Winery"), "Stufe 1 muss schema:Winery selektieren");
+assert.ok(!stage1Query.includes("schema:TouristAttraction"), "Stufe 1 darf keine fremden Typen selektieren");
+assert.ok(stage1Query.includes("con:limit 10000"), "Stufe 1 setzt con:limit 10000");
+assert.ok(detailQuery.includes("s:telephone"), "Stufe 2 muss telephone selektieren");
+assert.ok(detailQuery.includes("s:description/s:text? ?desc") && detailQuery.includes("FILTER(isLiteral(?desc))"), "Stufe 2 unterstützt direkte Beschreibungen und CreativeWork/text ohne IRIs");
+assert.ok(detailQuery.includes("UNION { ?s s:image ?img"), "Bildmetadaten laufen in einem eigenen UNION-Zweig ohne Kartesisches Produkt");
+[
+  "s:license ?dataLicense",
+  "s:publisher/s:name? ?publisher",
+  "s:sdPublisher/s:name? ?sdPublisher",
+  "s:creditText ?imgCredit",
+  "s:creator/s:name? ?imgCreator",
+  "s:copyrightHolder/s:name? ?imgHolder",
+  "s:copyrightNotice ?imgCopyright",
+  "s:url ?imgSource",
+  "s:sdLicense ?dl",
+  "?dl s:license ?dataLicense",
+  "?dl s:author/s:name? ?dataLicenseAuthor",
+  "?dl s:copyrightHolder/s:name? ?dataLicenseHolder",
+  "s:creditText ?dataCredit",
+  "s:copyrightNotice ?dataCopyright",
+].forEach((field) => {
+  assert.ok(detailQuery.includes(field), `Stufe 2 fragt Rechtefeld ${field} ab`);
 });
-assert.ok(query.includes("GROUP_CONCAT") && query.includes("ENCODE_FOR_URI"), "Bildmetadaten werden als zusammengehörige, kodierte Records gruppiert");
-["schema:license ?directDataLicenseValue", "schema:publisher ?publisherNode", "schema:sdPublisher ?sdPublisherNode", "schema:creditText ?imageCreditValue", "schema:creator ?imageCreatorNode", "schema:copyrightNotice ?imageCopyrightValue", "schema:url ?imageSourceValue"].forEach((field) => {
-  assert.ok(query.includes(field), `SPARQL fragt Rechtefeld ${field} ab`);
-});
-assert.ok(!query.includes('GROUP_CONCAT(DISTINCT ?imgUrl'), "Bild-URLs dürfen nicht unabhängig von ihren Rechten gruppiert werden");
-assert.ok(query.includes("?s schema:sdLicense ?dataLicenseNode") && query.includes("?dataLicenseNode schema:license ?linkedDataLicenseValue"), "Datenlizenz folgt dem dokumentierten sdLicense-Knotenpfad");
-assert.ok(query.includes("?dataLicenseNode schema:author ?dataLicenseAuthorNode") && query.includes("?dataLicenseAuthorNode schema:name ?dataLicenseAuthorNameValue"), "sdLicense-Autorname wird aufgelöst");
-assert.ok(query.includes("?dataLicenseNode schema:copyrightHolder ?dataLicenseCopyrightHolderNode") && query.includes("?dataLicenseCopyrightHolderNode schema:name ?dataLicenseCopyrightHolderNameValue"), "sdLicense-Rechteinhabername wird aufgelöst");
-assert.ok(query.includes('GROUP_CONCAT(DISTINCT ?dataLicenseAuthorValue; separator=" · ") AS ?dataLicenseAuthors') && query.includes('GROUP_CONCAT(DISTINCT ?dataLicenseCopyrightHolderValue; separator=" · ") AS ?dataLicenseCopyrightHolders'), "alle unterschiedlichen sdLicense-Autor- und Rechteinhabernamen bleiben erhalten");
-assert.ok(query.includes('GROUP_CONCAT(DISTINCT ?dataCreditValue; separator=" · ") AS ?dataCreditText') && query.includes('GROUP_CONCAT(DISTINCT ?dataCopyrightValue; separator=" · ") AS ?dataCopyrightNotice'), "Root-Credit- und Copyright-Belege werden ohne SAMPLE zusammengeführt");
-assert.ok(query.includes("?s schema:sdPublisher ?sdPublisherNode") && query.includes("?sdPublisherNode schema:name ?sdPublisherNameValue"), "sdPublisher wird über den Organisationsnamen aufgelöst");
-assert.ok(query.includes("?s schema:publisher ?publisherNode") && query.includes("?publisherNode schema:name ?publisherNameValue"), "publisher-Knoten wird über schema:name aufgelöst");
-assert.ok(query.includes("?imgObj schema:creator ?imageCreatorNode") && query.includes("?imageCreatorNode schema:name ?imageCreatorNameValue"), "Bild-creator-Knoten wird über schema:name aufgelöst");
-assert.ok(query.includes("?imgObj schema:copyrightHolder ?imageCopyrightHolderNode") && query.includes("?imageCopyrightHolderNode schema:name ?imageCopyrightHolderNameValue"), "Bild-copyrightHolder wird über schema:name aufgelöst");
-assert.ok(query.includes("ENCODE_FOR_URI(STR(COALESCE(?imageCopyrightHolderResolved"), "copyrightHolder hat einen eigenen Recordslot statt als Creator ausgegeben zu werden");
-assert.ok(query.includes("?s schema:creditText ?dataCreditValue") && query.includes("?s schema:copyrightNotice ?dataCopyrightValue"), "Root-Credit und -Copyright werden als eigene Textbelege abgefragt");
-assert.ok(query.includes('(GROUP_CONCAT(DISTINCT ?imageRecord; separator="\\n") AS ?imageRecords)'), "Bildrecords werden außen am bereits geo-gebundenen ?s aggregiert");
-assert.ok(!query.includes("SELECT ?s (GROUP_CONCAT") && !query.includes("SELECT ?s ?imgObj"), "es gibt keine globale oder per Bild verschachtelte Aggregations-Subquery");
+assert.ok(!detailQuery.includes("GROUP_CONCAT(DISTINCT ?imgUrl"), "Bild-URLs dürfen nicht unabhängig von ihren Rechten gruppiert werden");
 
 const classifications = [
   [{ "schema:name": "Besenwirtschaft Krug", "schema:description": "Traditionelle Winzervesper" }, "besen"],
@@ -43,35 +42,24 @@ classifications.forEach(([place, category]) => {
   assert.ok(app.classifyWinery(place).includes(category), `${place["schema:name"]} wird als ${category} klassifiziert`);
 });
 
-const record = [
-  "https://images.example.test/a.jpg",
-  "https://creativecommons.org/licenses/by/4.0/",
-  "Foto & Credit",
-  "Winzerin Beispiel",
-  "Bildrechte Verein",
-  "© Beispiel",
-  "https://example.test/quellen/foto-a",
-].map(encodeURIComponent).join("|");
-const poi = app.convertSparqlBindingToPoi({
-  s: { value: "https://example.test/winery" },
-  namePreferred: { value: "Winery", "xml:lang": "en" },
-  dataLicense: { value: "https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode.de" },
-  sdPublisher: { value: "Reiseland Brandenburg" },
-  dataCreditText: { value: "Credittext aus dem Wurzelknoten" },
-  dataCopyrightNotice: { value: "Copyright aus dem Wurzelknoten" },
-  dataLicenseAuthors: { value: "Autorin Eins · Autor Zwei" },
-  dataLicenseCopyrightHolders: { value: "Rechteinhaber Eins · Rechteinhaber Zwei" },
-  imageRecords: { value: record },
-}, "en");
+const [poi] = app.mergeWineryDetailBindings(["https://example.test/winery"], [
+  { s: { value: "https://example.test/winery" }, name: { value: "Winery" }, nameLang: { value: "en" } },
+  { s: { value: "https://example.test/winery" }, dataLicense: { value: "https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode.de" }, sdPublisher: { value: "Reiseland Brandenburg" }, dataCredit: { value: "Credittext aus dem Wurzelknoten" }, dataCopyright: { value: "Copyright aus dem Wurzelknoten" } },
+  { s: { value: "https://example.test/winery" }, dataLicenseAuthor: { value: "Autorin Eins" } },
+  { s: { value: "https://example.test/winery" }, dataLicenseAuthor: { value: "Autor Zwei" } },
+  { s: { value: "https://example.test/winery" }, dataLicenseHolder: { value: "Rechteinhaber Eins" } },
+  { s: { value: "https://example.test/winery" }, dataLicenseHolder: { value: "Rechteinhaber Zwei" } },
+  { s: { value: "https://example.test/winery" }, img: { value: "https://example.test/img/a" }, imgUrl: { value: "https://images.example.test/a.jpg" }, imgLicense: { value: "https://creativecommons.org/licenses/by/4.0/" }, imgCredit: { value: "Foto & Credit" }, imgCreator: { value: "Winzerin Beispiel" }, imgHolder: { value: "Bildrechte Verein" }, imgCopyright: { value: "© Beispiel" }, imgSource: { value: "https://example.test/quellen/foto-a" } },
+], "en");
 const image = poi["schema:image"];
 assert.strictEqual(image["schema:contentUrl"], "https://images.example.test/a.jpg");
 assert.strictEqual(image["schema:license"], "https://creativecommons.org/licenses/by/4.0/");
 assert.strictEqual(image["schema:creditText"], "Foto & Credit");
 assert.strictEqual(image["schema:creator"], "Winzerin Beispiel");
 assert.strictEqual(image["schema:copyrightHolder"], "Bildrechte Verein", "Rechteinhaber wird nicht als Urheber umetikettiert");
-assert.strictEqual(record.split("|").length, 7, "sieben getrennte Bildmetadaten im kodierten Record");
-const holderOnlyRecord = ["https://images.example.test/holder.jpg", "https://creativecommons.org/licenses/by/4.0/", "", "", "Bildrechte Verein", "© Beispielstadt", ""].map(encodeURIComponent).join("|");
-const holderOnly = app.convertSparqlBindingToPoi({ imageRecords: { value: holderOnlyRecord } });
+const [holderOnly] = app.mergeWineryDetailBindings(["https://example.test/holder"], [
+  { s: { value: "https://example.test/holder" }, img: { value: "https://example.test/img/h" }, imgUrl: { value: "https://images.example.test/holder.jpg" }, imgLicense: { value: "https://creativecommons.org/licenses/by/4.0/" }, imgHolder: { value: "Bildrechte Verein" }, imgCopyright: { value: "© Beispielstadt" } },
+]);
 assert.strictEqual(holderOnly["schema:image"]["schema:creator"], "");
 assert.strictEqual(holderOnly["schema:image"]["schema:copyrightHolder"], "Bildrechte Verein");
 const holderOnlyImage = app.normalizeDztPoi(holderOnly, 48, 9).images[0];
@@ -94,13 +82,13 @@ const convertedDataRights = app.renderDataRights(normalizedConvertedEvidence);
 assert.ok(convertedDataRights.includes("Autor: Autorin Eins · Autor Zwei") && convertedDataRights.includes("Rechteinhaber: Rechteinhaber Eins · Rechteinhaber Zwei"), "sdLicense-Autor und -Rechteinhaber erscheinen in den getrennten Credit- und Copyrightfeldern");
 assert.ok(!convertedDataRights.includes("Herausgeber: Autorin") && !convertedDataRights.includes("Herausgeber: Rechteinhaber"), "sdLicense-Namen werden nicht als Publisher umetikettiert");
 
-const localized = app.convertSparqlBindingToPoi({
-  namePreferred: { value: "English", "xml:lang": "en" },
-  nameDe: { value: "Deutsch", "xml:lang": "de" },
-  nameNeutral: { value: "Neutral" },
-  descPreferred: { value: "Description", "xml:lang": "en" },
-  descDe: { value: "Beschreibung", "xml:lang": "de" },
-}, "en");
+const [localized] = app.mergeWineryDetailBindings(["https://example.test/loc"], [
+  { s: { value: "https://example.test/loc" }, name: { value: "Deutsch" }, nameLang: { value: "de" } },
+  { s: { value: "https://example.test/loc" }, name: { value: "English" }, nameLang: { value: "en" } },
+  { s: { value: "https://example.test/loc" }, name: { value: "Neutral" }, nameLang: { value: "" } },
+  { s: { value: "https://example.test/loc" }, desc: { value: "Beschreibung" }, descLang: { value: "de" } },
+  { s: { value: "https://example.test/loc" }, desc: { value: "Description" }, descLang: { value: "en" } },
+], "en");
 assert.strictEqual(localized["schema:name"], "English");
 assert.strictEqual(localized["schema:description"], "Description");
 const localizedJsonLd = app.normalizeDztPoi({
@@ -121,7 +109,9 @@ const expandedDescription = app.normalizeDztPoi({
 assert.strictEqual(expandedDescription.description, "Expanded JSON-LD description", "direkte Normalize-Eingabe unterstützt erweitertes JSON-LD");
 const unresolvedDescription = app.normalizeDztPoi({ "schema:description": { "@id": "https://onlim.example/entity/description" } }, 48.5, 9.1);
 assert.strictEqual(unresolvedDescription.description, "", "Beschreibung gibt eine unaufgelöste CreativeWork-IRI nicht als Text aus");
-const zeroPoi = app.convertSparqlBindingToPoi({ s: { value: "https://example.test/zero" }, lat: { value: "0" }, lng: { value: "0" } });
+const [zeroPoi] = app.mergeWineryDetailBindings(["https://example.test/zero"], [
+  { s: { value: "https://example.test/zero" }, lat: { value: "0" }, lng: { value: "0" } },
+]);
 const normalizedZeroPoi = app.normalizeDztPoi(zeroPoi, 0, 0);
 assert.strictEqual(normalizedZeroPoi.lat, 0, "JSON-LD/SPARQL-Koordinaten am Äquator werden nicht als fehlend interpretiert");
 assert.strictEqual(normalizedZeroPoi.lng, 0);
@@ -204,15 +194,10 @@ const expandedHolderImage = app.normalizeDztPoi({
 assert.strictEqual(expandedHolderImage.images.length, 1, "erweitertes JSON-LD mit benanntem copyrightHolder bleibt nutzbar");
 assert.ok(expandedHolderImage.images[0].copyright.includes("Fotografin Beispiel") && expandedHolderImage.images[0].copyright.includes("Bildrechte Verein") && expandedHolderImage.images[0].copyright.includes("© Beispielstadt"), "direkte Normalize-Eingabe bewahrt Creator, copyrightHolder und notice");
 assert.ok(!expandedHolderImage.images[0].copyright.includes("example.test"), "unaufgelöste Bildrechte-IRIs werden nicht als Namen angezeigt");
-const gastroEvidenceRecord = ["https://images.example.test/gastro.jpg", "", "DZT-Fotohinweis", "", "", "", ""].map(encodeURIComponent).join("|");
-const gastroEvidence = app.convertSparqlBindingToPoi({
-  s: { value: "https://example.test/gastro" },
-  dataLicense: { value: "https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode.de" },
-  sdPublisher: { value: "Reiseland Brandenburg" },
-  dataCreditText: { value: "Credittext aus dem Wurzelknoten" },
-  dataCopyrightNotice: { value: "Copyright aus dem Wurzelknoten" },
-  imageRecords: { value: gastroEvidenceRecord },
-});
+const [gastroEvidence] = app.mergeWineryDetailBindings(["https://example.test/gastro"], [
+  { s: { value: "https://example.test/gastro" }, dataLicense: { value: "https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode.de" }, sdPublisher: { value: "Reiseland Brandenburg" }, dataCredit: { value: "Credittext aus dem Wurzelknoten" }, dataCopyright: { value: "Copyright aus dem Wurzelknoten" } },
+  { s: { value: "https://example.test/gastro" }, img: { value: "https://example.test/img/g" }, imgUrl: { value: "https://images.example.test/gastro.jpg" }, imgCredit: { value: "DZT-Fotohinweis" } },
+]);
 const rootRightsDoNotLicensePhoto = app.normalizeDztPoi(gastroEvidence, 48.5, 9.1);
 assert.strictEqual(rootRightsDoNotLicensePhoto.images.length, 0, "Dataset-Lizenz und Root-Credits übertragen keine Bildrechte");
 const modal = { innerHTML: "" };

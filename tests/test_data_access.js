@@ -133,24 +133,88 @@ async function runTests() {
   const languageCalls = [];
   const languageApp = loadRuntime({
     window: { location: { hostname: "portal.example.org", pathname: "/app/" } },
-    fetch: async (url) => { languageCalls.push(String(url)); return response(200, { results: { bindings: [] } }); },
+    fetch: async (url) => {
+      languageCalls.push(String(url));
+      const relay = new URL(String(url), "https://portal.example.org");
+      const relayPath = relay.searchParams.get("path");
+      const q = new URLSearchParams(relayPath.split("?")[1]).get("query");
+      if (q.includes("con:totalHits")) {
+        return response(200, { results: { bindings: [{ wgGeoTotal: { value: "1" } }] } });
+      }
+      return response(200, { results: { bindings: [] } });
+    },
   });
   const languageState = validState({ standardSprache: "en" });
   assert.deepStrictEqual(Array.from(await languageApp.loadDztData(languageState)), [], "gültiges results.bindings:[] ist ein echter Leerzustand");
-  const relay = new URL(languageCalls[0], "https://portal.example.org");
+  const relay = new URL(languageCalls[1], "https://portal.example.org");
   const relayPath = relay.searchParams.get("path");
   const query = new URLSearchParams(relayPath.split("?")[1]).get("query");
-  assert.match(query, /LANG\(\?\w+\)\)="en"/, "standardSprache=en fließt auch in die kompakte SPARQL-Abfrage ein");
-  for (const field of ["namePreferred", "descPreferred", "dataLicense", "dataLicenseAuthors", "dataLicenseCopyrightHolders", "imageRecords"]) {
-    assert.ok(query.includes(`AS?${field}`), `öffentlicher SPARQL-Ergebnisname ${field} bleibt erhalten`);
-  }
+  assert.match(query, /con:limit 10000/, "Stufe 1 setzt con:limit 10000 gegen Konnektor-Schwankung");
   const geoLiteral = query.match(/con:query("(?:\\.|[^"\\])*")/)[1];
   const shape = JSON.parse(JSON.parse(geoLiteral)).query.geo_shape.geometry.shape;
   assert.deepStrictEqual(shape.coordinates, [8.9564, 48.9328]);
   assert.strictEqual(shape.radius, "25km");
-  assert.ok(query.includes('separator=" · "'), "Attributionstrenner innerhalb von Literalen wird nicht verändert");
   await languageApp.loadDztData(validState({ lat: -89.12345678901234, lng: -179.12345678901234, umkreis: 100 }));
   assert.ok(languageCalls.every((url) => url.length < 7800), "auch lange Koordinaten bleiben mit Reserve unter 8 KiB");
+
+  const splitCalls = [];
+  const splitHits = [12000, 5000, 5000];
+  let splitHitIdx = 0;
+  let stage1Idx = 0;
+  const splitApp = loadRuntime({
+    window: { location: { hostname: "portal.example.org", pathname: "/app/" } },
+    fetch: async (url) => {
+      splitCalls.push(String(url));
+      const relayUrl = new URL(String(url), "https://portal.example.org");
+      const q = new URLSearchParams(relayUrl.searchParams.get("path").split("?")[1]).get("query");
+      if (q.includes("con:totalHits")) {
+        return response(200, { results: { bindings: [{ wgGeoTotal: { value: String(splitHits[splitHitIdx++]) } }] } });
+      }
+      if (q.includes("dzt-geo-shapes")) {
+        stage1Idx += 1;
+        if (stage1Idx === 1) {
+          return response(200, {
+            results: {
+              bindings: [
+                { s: { value: "https://example.test/w/far" }, lat: { value: "49.10" }, lng: { value: "8.9564" } },
+                { s: { value: "https://example.test/w/dup" }, lat: { value: "48.94" }, lng: { value: "8.9564" } },
+                { s: { value: "https://example.test/w/outside" }, lat: { value: "51.0" }, lng: { value: "8.9564" } },
+              ],
+            },
+          });
+        }
+        return response(200, {
+          results: {
+            bindings: [
+              { s: { value: "https://example.test/w/dup" }, lat: { value: "48.94" }, lng: { value: "8.9564" } },
+              ...Array.from({ length: 300 }, (_, i) => ({
+                s: { value: `https://example.test/w/n${String(i).padStart(3, "0")}` },
+                lat: { value: String(48.9328 + i * 0.0001) },
+                lng: { value: "8.9564" },
+              })),
+            ],
+          },
+        });
+      }
+      // Stufe 2: UNION-Details für den jeweiligen ID-Chunk
+      const ids = Array.from(q.matchAll(/<(https:\/\/example\.test\/w\/[^>]+)>/g), (m) => m[1]);
+      return response(200, {
+        results: {
+          bindings: ids.flatMap((id) => ([
+            { s: { value: id }, name: { value: `Wein ${id.split("/").pop()}` }, nameLang: { value: "de" } },
+            { s: { value: id }, name: { value: `Wine ${id.split("/").pop()}` }, nameLang: { value: "en" } },
+            { s: { value: id }, lat: { value: "48.9328" }, lng: { value: "8.9564" } },
+          ])),
+        },
+      });
+    },
+  });
+  const splitPois = await splitApp.loadDztData(validState({ standardSprache: "en", umkreis: 50 }));
+  assert.strictEqual(splitPois.length, 300, "zweistufiger Abruf über Teilflächen kappt global nach Entfernung bei 300");
+  assert.strictEqual(splitPois[0]["@id"], "https://example.test/w/n000", "nächstgelegenes Weingut steht an Position 1");
+  assert.strictEqual(splitPois[0]["schema:name"], "Wine n000", "standardSprache=en greift in Stufe 2");
+  assert.ok(!splitPois.some((p) => p["@id"] === "https://example.test/w/outside"), "Treffer außerhalb des Radius werden verworfen");
+  assert.ok(splitCalls.every((url) => url.length < 7800), "alle Anfragen inklusive Stufe-2-Pakete bleiben unter 8 KiB");
 
   [5, 10, 25, 50, 100].forEach((radius) => assert.strictEqual(languageApp.normalizeRadiusKm(String(radius)), radius));
   assert.strictEqual(languageApp.getConfiguredRadiusKm({ radiusKm: "5", umkreis: "100" }), 5, "nur radiusKm wird ausgewertet");
@@ -162,7 +226,7 @@ async function runTests() {
   const cachedRuntime = loadRuntime({
     sessionStorage: cacheStorage,
     window: { location: { hostname: "portal.example.org", pathname: "/app/" } },
-    fetch: async () => { cacheCalls++; return response(200, { results: { bindings: [] } }); },
+    fetch: async () => { cacheCalls++; return response(200, { results: { bindings: [{ wgGeoTotal: { value: "0" } }] } }); },
   });
   const cacheState = validState();
   const currentData = await cachedRuntime.loadDztData(cacheState);

@@ -26,7 +26,7 @@ Die Serverabfrage verwendet ausschließlich **`https://schema.org/Winery`**, kei
 
 Die feineren Erlebnis-Kategorien entstehen danach aus **Textheuristiken** in Namen/Beschreibungen. Diese bewusst gewählte Einordnung kann unvollständig oder ungenau sein; sie ist keine amtlich oder vom Betrieb bestätigte Klassifikation.
 
-Pro Abfrage werden höchstens **300 Weinorte** geladen. Karte, Kennzahlen, Filter, Liste und Katalog beziehen sich auf diesen Bestand. Beim Erreichen der Grenze kann es weitere, nicht geladene Betriebe geben; ein kleinerer Radius grenzt die Auswahl ein. Es wird keine Vollständigkeit des regionalen Angebots garantiert.
+Pro Abfrage werden höchstens **300 Weinorte** geladen (mit `con:limit 10000`, Vorabzählung über `con:totalHits` mit `envelope`-Teilflächen ab 10.000 Geo-Objekten, globaler Entfernungssortierung sowie zweistufigem Paketabruf über `UNION`, gemessen 01.12.2026 für Vaihingen/Enz: 25 km 121 Orte in 3,9 s, 50 km 266 Orte in 11,3 s, 100 km 300 von 388 Orten in 23,5 s). Karte, Kennzahlen, Filter, Liste und Katalog beziehen sich auf diesen Bestand. Beim Erreichen der Grenze kann es weitere, nicht geladene Betriebe geben; ein kleinerer Radius grenzt die Auswahl ein. Es wird keine Vollständigkeit des regionalen Angebots garantiert.
 
 ```text
 GET <App-Basispfad>/dzt?path=ts/v1/kg/sparql?query=...
